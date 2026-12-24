@@ -52,7 +52,8 @@ tests/
 ├── unit/           # Pure function tests (.mjs)
 │   ├── time-format.test.mjs
 │   ├── subtitle-generators.test.mjs
-│   └── file-validation.test.mjs
+│   ├── file-validation.test.mjs
+│   └── window-transcription.test.mjs
 ├── browser/        # agent-browser snapshot tests (.sh)
 │   ├── 01-initial-state.test.sh
 │   ├── 02-file-validation.test.sh
@@ -63,7 +64,8 @@ tests/
 │   ├── 07-state-transitions.test.sh
 │   ├── 08-responsive-layout.test.sh
 │   ├── 09-error-modes.test.sh
-│   └── 10-url-and-sample.test.sh
+│   ├── 10-url-and-sample.test.sh
+│   └── 11-transcription.test.sh
 └── fixtures/        # Short test videos & invalid files
 ```
 
