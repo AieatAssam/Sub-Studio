@@ -28,7 +28,7 @@ open http://localhost:8000
 | **Drag & drop** | Drop `.mp4` / `.webm` / `.mkv` / etc. onto the upload zone |
 | **File picker** | Click the upload zone and select a file |
 | **Paste URL** | Enter a CORS-enabled video URL and click Load |
-| **Try sample** | Click the 🎵 button — generates a 6s synthetic WAV using Web Audio API, no external file needed |
+| **Try sample** | Click the 🎵 button — transcribes a 22-second video that ships with the site (`assets/sample.mp4`) |
 
 ---
 
@@ -74,7 +74,6 @@ open http://localhost:8000
 | AI transcription | [Transformers.js](https://huggingface.co/docs/transformers.js) 4.3 | Runs Whisper tiny.en via ONNX Runtime Web (WebGPU or WASM fallback) |
 | Subtitle formats | Inline (`subtitle-utils.js`) | SRT, VTT, TXT generation — all pure functions, zero dependencies |
 | N/A | None needed | All processing uses browser-native APIs that don't require special HTTP headers |
-| Sample generation | Web Audio API | Synthesizes 6s of speech-like audio with sawtooth oscillator + envelope shaping |
 
 ---
 
@@ -121,7 +120,8 @@ tests/
 │   ├── 08-responsive-layout.test.sh
 │   ├── 09-error-modes.test.sh
 │   ├── 10-url-and-sample.test.sh
-│   └── 11-transcription.test.sh
+│   ├── 11-transcription.test.sh
+│   └── 12-sample-and-cancel.test.sh
 ├── fixtures/          # Short test videos & invalid files
 ├── run-all.sh         # Test harness
 └── screenshots/       # Captured during runs
@@ -166,12 +166,6 @@ Transformers.js compiles Hugging Face models to ONNX format and runs them throug
 
 When WebGPU is unavailable, it falls back to WASM with SIMD, running the same neural network on the CPU at roughly one-third the speed. Whisper runs in a web worker (`whisper-worker.js`), so the page stays responsive while it works. The audio is processed in windows of up to 30 seconds. Each one starts where the last finished line ended, so lines are not repeated or cut in half. A 90-minute lecture takes roughly 200 windows, each one running through the full 39-million-parameter transformer.
 
-### Synthesizing test data from nothing
-
-The "Try sample" button generates a 6-second WAV file using the Web Audio API's `OfflineAudioContext`. It creates a sawtooth oscillator — the richest harmonic content in the Web Audio API's built-in waveform types — and sweeps its frequency between 180Hz and 500Hz while a gain envelope pulses at roughly syllable cadence. The raw `Float32Array` buffer is then packed into a WAV container with a hand-coded 44-byte RIFF header.
-
-The same `encodeWav` function that packs this synthetic audio is also used internally for resampled audio buffers. The sample button tests the entire transcription pipeline end-to-end without requiring a video file on disk or a network request.
-
 ### Time formatting without rounding errors
 
 Subtitle timestamps require millisecond precision, but IEEE 754 floating point represents `125.678` as `125.677999999999...`. The naive approach — extracting fractional seconds with `Math.floor((s % 1) * 1000)` — produces off-by-one errors at seemingly arbitrary values.
@@ -190,9 +184,9 @@ The full pipeline (native audio extraction → Whisper → subtitle generation) 
 
 1. **Unit tests** (Node.js, zero browser) test every pure formatting and validation function with 130+ assertions. These run in milliseconds.
 2. **Browser DOM tests** (`agent-browser`) verify that every UI element exists, every state transition renders correctly, and every interaction produces the expected DOM mutation. These run headless Playwright.
-3. **Pipeline integration** (`11-transcription`) cuts a 40-second clip from the demo video and runs it through the real library and model on WASM. It needs `ffmpeg` and network access.
+3. **Pipeline integration** runs the real library and model. `11-transcription` uses a 40-second clip from the demo video, and also checks the switch to WASM when a GPU fails. `12-sample-and-cancel` covers the sample, cancelling, a video without sound and the playback fallback. Both need `ffmpeg` and network access.
 
-The 11 browser tests capture screenshots at every significant visual state. These images serve as both documentation and regression detection — a layout change that shifts a button by 2 pixels is immediately visible.
+The 12 browser tests capture screenshots at every significant visual state. These images serve as both documentation and regression detection — a layout change that shifts a button by 2 pixels is immediately visible.
 
 ---
 

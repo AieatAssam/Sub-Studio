@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SubStudio — AI Subtitles in Your Browser</title>
     <meta name="description" content="Generate subtitles from any video using AI — all in your browser, nothing uploaded." />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎬</text></svg>" />
     <style>
         *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -527,9 +528,9 @@
             <div class="url-row">
                 <input type="url" id="url-input" placeholder="https://example.com/video.mp4" spellcheck="false" autocomplete="url" />
                 <button id="url-load-btn" class="button-secondary">Load</button>
-                <button id="sample-btn" class="button-tertiary" title="Generate a short test audio clip in your browser">🎵 Try sample</button>
+                <button id="sample-btn" class="button-tertiary" title="Transcribe a 22-second sample video">🎵 Try sample</button>
             </div>
-            <div class="hint" id="url-hint">URL must support CORS. Try the <a href="#" id="sample-url-link">sample button</a> to generate a quick test clip.</div>
+            <div class="hint" id="url-hint">URL must support CORS. Or try the <a href="#" id="sample-url-link">22-second sample</a>.</div>
         </div>
 
         <!-- ═══ URL loading indicator ═══ -->
@@ -549,6 +550,7 @@
             <div class="progress-header">
                 <span class="icon" id="status-icon">🔄</span>
                 <span class="label" id="progress-label">Processing...</span>
+                <button id="cancel-btn" class="button-tertiary">Cancel</button>
             </div>
             <div class="progress-bar-track">
                 <div class="progress-bar-fill" id="progress-bar"></div>

@@ -27,7 +27,6 @@ transcribe() {
     agent-browser eval "window.longestFreeze = 0; window.lastTick = performance.now(); setInterval(() => { const now = performance.now(); window.longestFreeze = Math.max(window.longestFreeze, now - window.lastTick); window.lastTick = now; }, 50); true"
     # The highest progress shown, to check the bar never passes 100%
     agent-browser eval "window.maxProgress = 0; new MutationObserver(() => { window.maxProgress = Math.max(window.maxProgress, parseFloat(document.getElementById('progress-bar').style.width)); }).observe(document.getElementById('progress-bar'), { attributes: true }); true"
-    agent-browser click "#url-input" # Browsers block audio until the user interacts
     agent-browser upload "#file-input" "$CLIP"
     for try in $(seq 1 90); do
         STATE=$(agent-browser eval "document.querySelector('.subtitle-row') ? 'done' : document.getElementById('error-display').classList.contains('hidden') ? 'busy' : 'error: ' + document.getElementById('error-message').textContent" 2>&1 | sed 's/^"//;s/"$//')
