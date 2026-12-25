@@ -1,6 +1,6 @@
 # SubStudio 🎬
 
-**AI subtitle generation. 100% in your browser. Zero network after load.**
+**AI subtitle generation. 100% in your browser. Your video never leaves your device.**
 
 Drop a video (or paste a URL, or click "Try sample") → the browser's native decoders extract the audio → Transformers.js runs Whisper locally → timestamped subtitles appear → edit inline → export as SRT, VTT, or TXT. The entire pipeline stays on your machine. No uploads, no servers, no accounts.
 
@@ -9,7 +9,7 @@ Drop a video (or paste a URL, or click "Try sample") → the browser's native de
 ## Quick Start
 
 ```
-git clone https://github.com/AieatAssam/substudio.git
+git clone https://github.com/AieatAssam/Sub-Studio.git
 # Push to GitHub, enable Pages → source "GitHub Actions"
 # That's it. No build step, no npm install, no backend.
 ```
@@ -53,7 +53,7 @@ open http://localhost:8000
                              │                  directly
                     ┌────────▼────────┐
                     │  Transformers.js │  ◄── Whisper tiny.en
-                    │ (WebGPU / WASM) │     Word-level timestamps
+                    │ (WebGPU / WASM) │     Timestamped lines   
                     └────────┬────────┘
                              │
                     ┌────────▼────────┐
@@ -71,7 +71,7 @@ open http://localhost:8000
 | Layer | Library | What it does |
 |-------|---------|-------------|
 | Audio extraction | Browser Web Audio API (`decodeAudioData`) | Decodes audio natively, resamples to 16kHz mono PCM; falls back to `MediaRecorder` for containers browsers can't decode directly |
-| AI transcription | [Transformers.js](https://huggingface.co/docs/transformers.js) v2+ | Runs Whisper tiny.en via ONNX Runtime Web (WebGPU or WASM fallback) |
+| AI transcription | [Transformers.js](https://huggingface.co/docs/transformers.js) 4.3 | Runs Whisper tiny.en via ONNX Runtime Web (WebGPU or WASM fallback) |
 | Subtitle formats | Inline (`subtitle-utils.js`) | SRT, VTT, TXT generation — all pure functions, zero dependencies |
 | N/A | None needed | All processing uses browser-native APIs that don't require special HTTP headers |
 | Sample generation | Web Audio API | Synthesizes 6s of speech-like audio with sawtooth oscillator + envelope shaping |
@@ -133,11 +133,13 @@ CI runs the tests on every pull request (`.github/workflows/test.yml`). A push t
 
 ## Performance
 
-| Model | Size | Speed (10s audio) |
-|-------|------|-------------------|
-| Whisper tiny.en | ~40MB download (INT8 quantized) | ~5-15s with WebGPU, ~20-40s with WASM |
+| Whisper tiny.en on | Model download | Speed |
+|--------------------|----------------|-------|
+| WebGPU (graphics card) | ~120MB | Roughly 3× faster than WASM on an Apple silicon Mac |
+| WASM (processor) | ~40MB | Works everywhere, including phones |
 
-- Model is cached in IndexedDB after first download → works offline
+- The app picks WebGPU when the browser offers a real GPU, and switches to WASM if the GPU fails. The badge in the header shows which one is in use.
+- The model is cached by the browser after the first download (not on Android)
 - Audio extraction via native browser decoders usually completes in 1-5s depending on video length
 
 ---
@@ -160,9 +162,9 @@ The original SubStudio used FFmpeg.wasm, which required `SharedArrayBuffer` and 
 
 ### Neural network inference without a server
 
-Transformers.js compiles Hugging Face models to ONNX format and runs them through ONNX Runtime Web. The Whisper tiny.en model is an INT8-quantized ~40MB neural network with approximately 39 million parameters. Loading it triggers a download from the Hugging Face CDN (cached in IndexedDB forever after), then the browser's WebGPU API — if available — dispatches matrix multiplications to the local GPU.
+Transformers.js compiles Hugging Face models to ONNX format and runs them through ONNX Runtime Web. Whisper tiny.en is a neural network with approximately 39 million parameters. Loading it triggers a download from the Hugging Face CDN (cached by the browser after that), then the browser's WebGPU API — if available — dispatches matrix multiplications to the local GPU.
 
-When WebGPU is unavailable, it falls back to WASM with SIMD, running the same neural network on the CPU at roughly one-third the speed. The audio is processed in windows of up to 30 seconds. Each one starts where the last finished line ended, so lines are not repeated or cut in half. A 90-minute lecture takes roughly 200 windows, each one running through the full 39-million-parameter transformer.
+When WebGPU is unavailable, it falls back to WASM with SIMD, running the same neural network on the CPU at roughly one-third the speed. Whisper runs in a web worker (`whisper-worker.js`), so the page stays responsive while it works. The audio is processed in windows of up to 30 seconds. Each one starts where the last finished line ended, so lines are not repeated or cut in half. A 90-minute lecture takes roughly 200 windows, each one running through the full 39-million-parameter transformer.
 
 ### Synthesizing test data from nothing
 
@@ -209,7 +211,7 @@ Chrome/Edge recommended for WebGPU acceleration (~3× faster transcription).
 
 ## Privacy
 
-This application makes zero network requests after the initial page load. The AI model is downloaded once from Hugging Face's CDN (~40MB) and cached in IndexedDB. Your video file, the extracted audio, the transcribed text — none of it ever leaves your device.
+The app downloads its transcription library from jsDelivr and the AI model from Hugging Face, and the browser caches them. Your video file, the extracted audio, the transcribed text — none of it ever leaves your device.
 
 ---
 
