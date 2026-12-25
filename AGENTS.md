@@ -66,7 +66,8 @@ tests/
 │   ├── 09-error-modes.test.sh
 │   ├── 10-url-and-sample.test.sh
 │   ├── 11-transcription.test.sh
-│   └── 12-sample-and-cancel.test.sh
+│   ├── 12-sample-and-cancel.test.sh
+│   └── 13-language.test.sh
 └── fixtures/        # Short test videos & invalid files
 ```
 

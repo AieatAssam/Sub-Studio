@@ -121,6 +121,25 @@
         }
         #file-input { display: none; }
 
+        /* ─── Language ────────────────────────────────────────────────── */
+        #language-section {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px 12px;
+            font-size: .85rem;
+            color: var(--text2);
+        }
+        #language-select {
+            max-width: 100%;
+            padding: 8px 12px;
+            border-radius: var(--radius-sm);
+            border: 1px solid var(--border);
+            background: var(--bg2);
+            color: var(--text);
+            font: inherit;
+        }
+
         /* ─── URL Input ───────────────────────────────────────────────── */
         #url-section {
             margin-top: -8px;
@@ -520,6 +539,16 @@
             <div class="text" id="drop-text">📁 Drop a video file here or click to browse</div>
             <div class="hint">Supports MP4, WebM, MOV, AVI, MKV &mdash; up to 2GB</div>
             <input type="file" id="file-input" accept="video/*" />
+        </div>
+
+        <!-- ═══ Language ═══ -->
+        <div id="language-section">
+            <label for="language-select">Spoken language</label>
+            <select id="language-select">
+                <option value="en">English</option>
+                <option value="en-accurate">English, more accurate (larger download, slower)</option>
+                <optgroup id="other-languages" label="Other languages (larger download, slower)"></optgroup>
+            </select>
         </div>
 
         <!-- ═══ URL Input ═══ -->

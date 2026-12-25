@@ -1,23 +1,24 @@
 /* whisper-worker.js — Runs Whisper off the main thread, so the page stays responsive.
  *
- * In:  { type: 'load', device, useCache }   then   { type: 'run', samples }
+ * In:  { type: 'load', device, model, useCache }   then   { type: 'run', samples, language }
  * Out: { type: 'progress', loaded, total }, { type: 'ready' }, { type: 'result', chunks },
  *      { type: 'error', message }
  */
 
 const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
-const MODEL = 'onnx-community/whisper-tiny.en';
 const MODEL_FORMAT = {
     webgpu: { encoder_model: 'fp32', decoder_model_merged: 'q4' },
     wasm: 'q8',
 };
 
 let transcribe;
+let isEnglishOnly;
 
-async function load({ device, useCache }) {
+async function load({ device, model, useCache }) {
     const { pipeline, env } = await import(TRANSFORMERS_URL);
     env.useBrowserCache = useCache;
-    transcribe = await pipeline('automatic-speech-recognition', MODEL, {
+    isEnglishOnly = model.endsWith('.en');
+    transcribe = await pipeline('automatic-speech-recognition', model, {
         device,
         dtype: MODEL_FORMAT[device],
         progress_callback: ({ status, loaded, total }) => {
@@ -27,8 +28,11 @@ async function load({ device, useCache }) {
     postMessage({ type: 'ready' });
 }
 
-async function run({ samples }) {
-    const { chunks } = await transcribe(samples, { return_timestamps: true });
+async function run({ samples, language }) {
+    const { chunks } = await transcribe(samples, {
+        return_timestamps: true,
+        ...(isEnglishOnly ? {} : { language, task: 'transcribe' }), // English-only models reject these
+    });
     postMessage({ type: 'result', chunks });
 }
 
