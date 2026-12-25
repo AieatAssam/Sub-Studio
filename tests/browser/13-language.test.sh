@@ -74,6 +74,28 @@ check "Captions are marked as German" "document.getElementById('subtitle-track')
 run_with fr
 check "Switching between other languages keeps the model" \
     "window.sent.every(m => m.type === 'run') && window.sent[0].language === 'fr'"
+
+echo "   ── A second file on the results page ──"
+agent-browser eval "(() => {
+    const text = document.querySelector('.subtitle-text');
+    text.value = 'My edit';
+    text.dispatchEvent(new Event('input'));
+    window.fakePost = window.Worker.prototype.postMessage;
+    window.Worker.prototype.postMessage = () => {}; // Never finishes
+    document.getElementById('sample-btn').click();
+    return true;
+})()" >/dev/null
+for try in $(seq 1 20); do
+    if [ "$(agent-browser eval "document.getElementById('progress-label').textContent.includes('AI model') || document.getElementById('progress-label').textContent.startsWith('Transcribing')" 2>&1)" = "true" ]; then break; fi
+    sleep 1
+done
+agent-browser eval "document.getElementById('format-select').dispatchEvent(new Event('change')); true" >/dev/null
+check "Finished subtitles keep their own file name" "document.getElementById('download-btn').download === 'clip.srt'"
+agent-browser eval "document.getElementById('cancel-btn').click()" >/dev/null
+check "Cancel keeps the finished, edited subtitles" \
+    "document.querySelector('.subtitle-text').value === 'My edit' && !document.getElementById('result-section').classList.contains('hidden') && document.getElementById('progress-section').classList.contains('hidden')"
+agent-browser eval "window.Worker.prototype.postMessage = window.fakePost; true" >/dev/null
+
 run_with fr sample
 check "The sample is always transcribed in English" "window.sent.at(-1).language === 'en'"
 

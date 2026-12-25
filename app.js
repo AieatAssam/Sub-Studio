@@ -165,10 +165,13 @@ async function transcribeWindows(samples, sampleRate, runWindow) {
 }
 
 const isAndroid = /android/i.test(navigator.userAgent);
+// iPads say they are Macs, but Macs have no touch screen
+const isMobile = isAndroid || /iphone|ipad/i.test(navigator.userAgent)
+    || (/macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 
 // Which device can run the model: 'webgpu' needs a real GPU, not just the API
 async function detectDevice() {
-    if (isAndroid) return 'wasm'; // The larger GPU model runs out of memory on phones
+    if (isMobile) return 'wasm'; // The larger GPU model runs out of memory on phones
     try {
         const adapter = await navigator.gpu?.requestAdapter();
         return adapter && !adapter.info?.isFallbackAdapter ? 'webgpu' : 'wasm';
@@ -178,9 +181,8 @@ async function detectDevice() {
 }
 
 // Small English model by default. Other languages need the larger one to be usable, and are
-// listed only if it got a short clear test sentence almost entirely right.
-const LANGUAGES = ['ca', 'de', 'es', 'fi', 'fr', 'hr', 'hu', 'id', 'it', 'ja', 'ko', 'nl', 'pl', 'pt',
-    'ru', 'sv', 'tr', 'uk', 'vi', 'zh'];
+// listed only if it got at least 80% of the words right in a short clear test passage.
+const LANGUAGES = ['ca', 'de', 'es', 'fr', 'id', 'it', 'ja', 'ko', 'pt', 'ru', 'sv', 'tr', 'vi', 'zh'];
 
 // Turn the chosen option ('en', 'en-accurate' or a language code) into a model and language
 function getSpeechOptions(choice) {
@@ -591,7 +593,6 @@ async function runPipeline(videoFile, language = dom.languageSelect.value) {
     const { signal } = job;
     const speech = getSpeechOptions(language);
     hideError();
-    state.videoFile = videoFile;
 
     try {
         // Step 1: Extract audio
@@ -609,6 +610,7 @@ async function runPipeline(videoFile, language = dom.languageSelect.value) {
 
         state.transcription = result;
         state.subtitles = result.subtitles;
+        state.videoFile = videoFile; // Only now: earlier results stay usable until replaced
         dom.subtitleTrack.srclang = speech.language;
 
         // If no timestamps (single segment without timing), estimate
@@ -738,6 +740,7 @@ function updateExportButtons() {
 // File input
 dom.fileInput.addEventListener('change', (e) => {
     const file = e.target.files?.[0];
+    e.target.value = ''; // So the same file can be chosen again
     if (file) handleFile(file);
 });
 
@@ -808,7 +811,14 @@ dom.copyBtn.addEventListener('click', async () => {
     }
 });
 
-dom.cancelBtn.addEventListener('click', resetAll);
+dom.cancelBtn.addEventListener('click', () => {
+    if (!state.subtitles) {
+        resetAll();
+        return;
+    }
+    job.abort(); // Go back to the finished subtitles of the previous file
+    setStatus('complete', 100);
+});
 
 // Clear / start over
 dom.clearBtn.addEventListener('click', () => {

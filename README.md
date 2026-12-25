@@ -138,12 +138,13 @@ CI runs the tests on every pull request (`.github/workflows/test.yml`). A push t
 |-----------------|-------|-----------------|---------------|
 | English | Whisper tiny.en | ~120MB | ~40MB |
 | English, more accurate | Whisper base.en | ~205MB | ~76MB |
-| 20 other languages | Whisper base | ~205MB | ~76MB |
+| 14 other languages | Whisper base | ~205MB | ~76MB |
 
+- The other languages are those where Whisper base got at least 80% of the words right in a short, clear, computer-spoken passage, on both WebGPU and WASM.
 - WebGPU was roughly 3× faster than WASM on an Apple silicon Mac.
 - Other languages are written down as spoken, not translated. Expect more mistakes than in English.
 
-- The app picks WebGPU when the browser offers a real GPU, and switches to WASM if the GPU fails. The badge in the header shows which one is in use.
+- The app picks WebGPU when the browser offers a real GPU, and switches to WASM if the GPU fails. Phones and tablets always use WASM, because the GPU version needs more memory. The badge in the header shows which one is in use.
 - The model is cached by the browser after the first download (not on Android)
 - Audio extraction via native browser decoders usually completes in 1-5s depending on video length
 
@@ -197,14 +198,9 @@ The 13 browser tests capture screenshots at every significant visual state. Thes
 
 ## Browser Support
 
-| Browser | WebGPU | WASM SIMD | Status |
-|---------|--------|-----------|--------|
-| Chrome 113+ | ✅ | ✅ | Best experience |
-| Edge 113+ | ✅ | ✅ | Best experience |
-| Firefox 125+ | ✅ | ✅ | Good |
-| Safari 18+ | ✅ | ✅ | Limited |
+Tested in Chrome on macOS (WebGPU and WASM) and on Linux (WASM). Other Chromium browsers should behave the same.
 
-Chrome/Edge recommended for WebGPU acceleration (~3× faster transcription).
+Firefox, Safari and phones have not been tested with the current version. They need support for module web workers and for decoding the file's audio.
 
 ---
 
