@@ -127,7 +127,7 @@ tests/
 └── screenshots/       # Captured during runs
 ```
 
-CI tests run automatically on push via `.github/workflows/test.yml`.
+CI runs the tests on every pull request (`.github/workflows/test.yml`). A push to `main` runs them again, and the site is published only if they pass (`.github/workflows/deploy.yml`).
 
 ---
 
