@@ -52,7 +52,7 @@ open http://localhost:8000
                     └────────┬──────────┘       that can't be decoded
                              │                  directly
                     ┌────────▼────────┐
-                    │  Transformers.js │  ◄── Whisper tiny.en
+                    │  Transformers.js │  ◄── Whisper        
                     │ (WebGPU / WASM) │     Timestamped lines   
                     └────────┬────────┘
                              │
@@ -71,7 +71,7 @@ open http://localhost:8000
 | Layer | Library | What it does |
 |-------|---------|-------------|
 | Audio extraction | Browser Web Audio API (`decodeAudioData`) | Decodes audio natively, resamples to 16kHz mono PCM; falls back to `MediaRecorder` for containers browsers can't decode directly |
-| AI transcription | [Transformers.js](https://huggingface.co/docs/transformers.js) 4.3 | Runs Whisper tiny.en via ONNX Runtime Web (WebGPU or WASM fallback) |
+| AI transcription | [Transformers.js](https://huggingface.co/docs/transformers.js) 4.3 | Runs Whisper tiny or base via ONNX Runtime Web (WebGPU or WASM fallback) |
 | Subtitle formats | Inline (`subtitle-utils.js`) | SRT, VTT, TXT generation — all pure functions, zero dependencies |
 | N/A | None needed | All processing uses browser-native APIs that don't require special HTTP headers |
 
@@ -121,7 +121,8 @@ tests/
 │   ├── 09-error-modes.test.sh
 │   ├── 10-url-and-sample.test.sh
 │   ├── 11-transcription.test.sh
-│   └── 12-sample-and-cancel.test.sh
+│   ├── 12-sample-and-cancel.test.sh
+│   └── 13-language.test.sh
 ├── fixtures/          # Short test videos & invalid files
 ├── run-all.sh         # Test harness
 └── screenshots/       # Captured during runs
@@ -133,10 +134,14 @@ CI runs the tests on every pull request (`.github/workflows/test.yml`). A push t
 
 ## Performance
 
-| Whisper tiny.en on | Model download | Speed |
-|--------------------|----------------|-------|
-| WebGPU (graphics card) | ~120MB | Roughly 3× faster than WASM on an Apple silicon Mac |
-| WASM (processor) | ~40MB | Works everywhere, including phones |
+| Spoken language | Model | WebGPU download | WASM download |
+|-----------------|-------|-----------------|---------------|
+| English | Whisper tiny.en | ~120MB | ~40MB |
+| English, more accurate | Whisper base.en | ~205MB | ~76MB |
+| 20 other languages | Whisper base | ~205MB | ~76MB |
+
+- WebGPU was roughly 3× faster than WASM on an Apple silicon Mac.
+- Other languages are written down as spoken, not translated. Expect more mistakes than in English.
 
 - The app picks WebGPU when the browser offers a real GPU, and switches to WASM if the GPU fails. The badge in the header shows which one is in use.
 - The model is cached by the browser after the first download (not on Android)
@@ -186,7 +191,7 @@ The full pipeline (native audio extraction → Whisper → subtitle generation) 
 2. **Browser DOM tests** (`agent-browser`) verify that every UI element exists, every state transition renders correctly, and every interaction produces the expected DOM mutation. These run headless Playwright.
 3. **Pipeline integration** runs the real library and model. `11-transcription` uses a 40-second clip from the demo video, and also checks the switch to WASM when a GPU fails. `12-sample-and-cancel` covers the sample, cancelling, a video without sound and the playback fallback. Both need `ffmpeg` and network access.
 
-The 12 browser tests capture screenshots at every significant visual state. These images serve as both documentation and regression detection — a layout change that shifts a button by 2 pixels is immediately visible.
+The 13 browser tests capture screenshots at every significant visual state. These images serve as both documentation and regression detection — a layout change that shifts a button by 2 pixels is immediately visible.
 
 ---
 

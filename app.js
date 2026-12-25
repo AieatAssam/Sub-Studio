@@ -177,12 +177,35 @@ async function detectDevice() {
     }
 }
 
+// Small English model by default. Other languages need the larger one to be usable, and are
+// listed only if it got a short clear test sentence almost entirely right.
+const LANGUAGES = ['ca', 'de', 'es', 'fi', 'fr', 'hr', 'hu', 'id', 'it', 'ja', 'ko', 'nl', 'pl', 'pt',
+    'ru', 'sv', 'tr', 'uk', 'vi', 'zh'];
+
+// Turn the chosen option ('en', 'en-accurate' or a language code) into a model and language
+function getSpeechOptions(choice) {
+    if (choice === 'en') return { model: 'onnx-community/whisper-tiny.en', language: 'en' };
+    if (choice === 'en-accurate') return { model: 'onnx-community/whisper-base.en', language: 'en' };
+    return { model: 'onnx-community/whisper-base', language: choice };
+}
+
+function initLanguageSelect() {
+    const names = new Intl.DisplayNames(['en'], { type: 'language' });
+    LANGUAGES.map(code => [names.of(code), code]).sort(([a], [b]) => a.localeCompare(b))
+        .forEach(([name, code]) => $('other-languages').append(new Option(name, code)));
+    const saved = localStorage.getItem('language');
+    if ([...dom.languageSelect.options].some(o => o.value === saved)) dom.languageSelect.value = saved;
+    dom.languageSelect.addEventListener('change', () => {
+        localStorage.setItem('language', dom.languageSelect.value);
+    });
+}
+
 let transcriber = null; // Kept for the next file
 
 // Start Whisper in a worker. A device that failed can leave the library broken,
 // so every attempt gets a new worker.
-async function loadTranscriber(device, onProgress, signal) {
-    if (transcriber?.device === device) return transcriber;
+async function loadTranscriber(device, model, onProgress, signal) {
+    if (transcriber?.device === device && transcriber.model === model) return transcriber;
     transcriber?.stop();
 
     const worker = new Worker(new URL('whisper-worker.js', import.meta.url), { type: 'module' });
@@ -225,14 +248,15 @@ async function loadTranscriber(device, onProgress, signal) {
     });
 
     try {
-        await request({ type: 'load', device, useCache: !isAndroid }, signal, 120000);
+        await request({ type: 'load', device, model, useCache: !isAndroid }, signal, 120000);
     } catch (err) {
         stop();
         throw err;
     }
     transcriber = {
         device,
-        run: async (samples, signal) => (await request({ type: 'run', samples }, signal)).chunks,
+        model,
+        run: async (samples, language, signal) => (await request({ type: 'run', samples, language }, signal)).chunks,
         stop,
     };
     return transcriber;
@@ -283,6 +307,7 @@ const dom = {
     // URL & sample
     urlSection: $('url-section'),
     urlInput: $('url-input'),
+    languageSelect: $('language-select'),
     urlLoadBtn: $('url-load-btn'),
     sampleBtn: $('sample-btn'),
     sampleUrlLink: $('sample-url-link'),
@@ -460,10 +485,10 @@ async function captureAudioFromVideo(videoFile, onProgress, signal) {
 
 // ─── Pipeline: AI Transcription ──────────────────────────────────────────────
 
-async function transcribeAudio(audioData, signal) {
+async function transcribeAudio(audioData, { model: modelName, language }, signal) {
     const load = async (device) => {
-        setStatus('loading-model', 0, 'Loading AI model (Whisper tiny)...');
-        const loaded = await loadTranscriber(device, ({ loaded, total }) => {
+        setStatus('loading-model', 0, 'Loading AI model...');
+        const loaded = await loadTranscriber(device, modelName, ({ loaded, total }) => {
             const mb = (bytes) => Math.round(bytes / 1e6);
             setStatus('loading-model', Math.round(loaded / total * 30) || 0,
                 `Loading AI model: ${mb(loaded)} of ${mb(total)} MB...`);
@@ -493,11 +518,11 @@ async function transcribeAudio(audioData, signal) {
     }
     const transcribe = async (data) => {
         try {
-            return await model.run(data, signal);
+            return await model.run(data, language, signal);
         } catch (err) {
             if (model.device === 'wasm' || signal.aborted) throw err;
             await useBackup(err);
-            return model.run(data, signal);
+            return model.run(data, language, signal);
         }
     };
 
@@ -560,10 +585,11 @@ async function transcribeAudio(audioData, signal) {
 
 let job = null; // AbortController of the file being processed
 
-async function runPipeline(videoFile) {
+async function runPipeline(videoFile, language = dom.languageSelect.value) {
     job?.abort(); // A new file replaces the one in progress
     job = new AbortController();
     const { signal } = job;
+    const speech = getSpeechOptions(language);
     hideError();
     state.videoFile = videoFile;
 
@@ -578,11 +604,12 @@ async function runPipeline(videoFile) {
         state.audioBlob = audioData;
 
         // Step 2: Transcribe
-        const result = await transcribeAudio(audioData, signal);
+        const result = await transcribeAudio(audioData, speech, signal);
         signal.throwIfAborted();
 
         state.transcription = result;
         state.subtitles = result.subtitles;
+        dom.subtitleTrack.srclang = speech.language;
 
         // If no timestamps (single segment without timing), estimate
         if (state.subtitles.length === 1 && state.subtitles[0].end === 0) {
@@ -864,7 +891,9 @@ async function loadSample() {
     try {
         const response = await fetch(new URL('assets/sample.mp4', import.meta.url));
         if (!response.ok) throw new Error(`Server returned ${response.status}`);
-        handleFile(new File([await response.blob()], 'sample.mp4', { type: 'video/mp4' }));
+        const file = new File([await response.blob()], 'sample.mp4', { type: 'video/mp4' });
+        const isEnglish = dom.languageSelect.value.startsWith('en');
+        handleFile(file, isEnglish ? undefined : 'en'); // The sample is in English
     } catch (err) {
         console.error('Sample error:', err);
         showError(`Could not load the sample: ${err.message}. Try uploading a file instead.`);
@@ -873,7 +902,7 @@ async function loadSample() {
 
 // ─── File Validation ─────────────────────────────────────────────────────────
 
-function handleFile(file) {
+function handleFile(file, language) {
     hideError();
 
     const isVideo = isValidVideoFile(file);
@@ -893,7 +922,7 @@ function handleFile(file) {
     dom.dropText.textContent = `🎬 ${file.name}`;
 
     // Start the pipeline
-    runPipeline(file);
+    runPipeline(file, language);
 }
 
 // ─── Reset ───────────────────────────────────────────────────────────────────
@@ -962,6 +991,7 @@ document.addEventListener('DOMContentLoaded', () => {
         loadSample();
     });
 
+    initLanguageSelect();
     detectDevice().then(updateRuntimeBadge);
 
     resetAll();
