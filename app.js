@@ -164,20 +164,6 @@ async function transcribeWindows(samples, sampleRate, runWindow) {
     return cues;
 }
 
-function estimateDurationFromWav(buffer) {
-    if (!buffer || buffer.byteLength < 44) return 0;
-    const view = new DataView(buffer);
-    if (view.getUint32(0) !== 0x52494646) return 0;
-    const dataSize = view.getUint32(4, true);
-    const sampleRate = view.getUint32(24, true);
-    const channels = view.getUint16(22, true);
-    const bitsPerSample = view.getUint16(34, true);
-    if (!sampleRate || !channels || !bitsPerSample) return 0;
-    const dataBytes = dataSize - 36;
-    const denom = sampleRate * channels * (bitsPerSample / 8);
-    return denom > 0 ? dataBytes / denom : 0;
-}
-
 const isAndroid = /android/i.test(navigator.userAgent);
 
 // Which device can run the model: 'webgpu' needs a real GPU, not just the API
@@ -195,13 +181,16 @@ let transcriber = null; // Kept for the next file
 
 // Start Whisper in a worker. A device that failed can leave the library broken,
 // so every attempt gets a new worker.
-async function loadTranscriber(device, onProgress) {
+async function loadTranscriber(device, onProgress, signal) {
     if (transcriber?.device === device) return transcriber;
     transcriber?.stop();
-    transcriber = null;
 
     const worker = new Worker(new URL('whisper-worker.js', import.meta.url), { type: 'module' });
-    const request = (message, stallMs) => new Promise((resolve, reject) => {
+    const stop = () => {
+        worker.terminate();
+        transcriber = null;
+    };
+    const request = (message, signal, stallMs) => new Promise((resolve, reject) => {
         // Give up when nothing has happened for a while, not when a download is slow
         let timer;
         const restartTimer = () => {
@@ -212,8 +201,14 @@ async function loadTranscriber(device, onProgress) {
         };
         const finish = (settle, value) => {
             clearTimeout(timer);
+            signal.removeEventListener('abort', onAbort);
             settle(value);
         };
+        const onAbort = () => {
+            stop(); // The model cannot be interrupted, only ended
+            finish(reject, signal.reason);
+        };
+        signal.addEventListener('abort', onAbort);
         worker.onmessage = ({ data }) => {
             if (data.type === 'progress') {
                 restartTimer();
@@ -230,15 +225,15 @@ async function loadTranscriber(device, onProgress) {
     });
 
     try {
-        await request({ type: 'load', device, useCache: !isAndroid }, 120000);
+        await request({ type: 'load', device, useCache: !isAndroid }, signal, 120000);
     } catch (err) {
-        worker.terminate();
+        stop();
         throw err;
     }
     transcriber = {
         device,
-        run: async (samples) => (await request({ type: 'run', samples })).chunks,
-        stop: () => worker.terminate(),
+        run: async (samples, signal) => (await request({ type: 'run', samples }, signal)).chunks,
+        stop,
     };
     return transcriber;
 }
@@ -281,6 +276,7 @@ const dom = {
     errorDisplay: $('error-display'),
     errorMessage: $('error-message'),
     clearBtn: $('clear-btn'),
+    cancelBtn: $('cancel-btn'),
     statsSection: $('stats-section'),
     statsContent: $('stats-content'),
 
@@ -351,233 +347,127 @@ function hideError() {
 // Extracts 16kHz mono PCM audio from video files using the browser's native
 // decoders. No FFmpeg.wasm or SharedArrayBuffer needed.
 
-// AudioContext helper — creates a context in the correct state for mobile
-async function createActiveAudioContext() {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    // On mobile Chrome, AudioContext starts suspended and needs user gesture.
-    // Since the user triggered this (click/drop), resume() should work.
-    if (ctx.state === 'suspended') {
-        try {
-            await ctx.resume();
-        } catch (resumeErr) {
-            console.warn('AudioContext resume failed:', resumeErr);
-        }
-    }
-    return ctx;
-}
+const SAMPLE_RATE = 16000; // What Whisper expects
 
-async function extractAudio(videoFile, onProgress) {
+async function extractAudio(videoFile, onProgress, signal) {
     onProgress(10, 'Decoding audio via browser...');
 
     const arrayBuffer = await videoFile.arrayBuffer();
-    const audioCtx = await createActiveAudioContext();
-
+    signal.throwIfAborted();
     let audioBuffer;
-
-    // Strategy 1: decodeAudioData on the full file (works for most formats
-    // on desktop, limited on mobile where video container decode may fail)
     try {
-        audioBuffer = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
-        // Verify we got actual audio (non-zero length)
-        if (!audioBuffer || audioBuffer.length === 0) {
-            throw new Error('Decoded audio buffer is empty');
-        }
+        audioBuffer = await decodeAudio(arrayBuffer);
     } catch (decodeErr) {
-        console.warn('decodeAudioData failed, trying MediaRecorder fallback:', decodeErr.message);
+        signal.throwIfAborted();
+        console.warn('decodeAudioData failed, playing the video instead:', decodeErr.message);
         onProgress(30, 'Playing video to capture audio...');
-        // Strategy 2: play video through a <video> element and capture via MediaRecorder
-        try {
-            audioBuffer = await captureAudioFromVideo(videoFile, onProgress);
-        } catch (captureErr) {
-            console.error('MediaRecorder fallback also failed:', captureErr);
-            // Strategy 3: last resort — try decodeAudioData on just the audio
-            // portion (some mobile browsers handle audio-only files but not video)
-            throw new Error('Could not extract audio from this video on this browser. '
-                + 'Try the sample button to test with generated audio, '
-                + 'or use a different browser (Chrome desktop recommended).');
+        audioBuffer = await captureAudioFromVideo(videoFile, onProgress, signal);
+    }
+
+    const { numberOfChannels, length } = audioBuffer;
+    let samples = audioBuffer.getChannelData(0);
+    if (numberOfChannels > 1) {
+        samples = new Float32Array(length);
+        for (let ch = 0; ch < numberOfChannels; ch++) {
+            const channel = audioBuffer.getChannelData(ch);
+            for (let i = 0; i < length; i++) samples[i] += channel[i] / numberOfChannels;
         }
     }
-
-    onProgress(70, 'Resampling to 16kHz...');
-
-    // Get raw PCM data (mono mix)
-    const numChannels = audioBuffer.numberOfChannels;
-    const originalRate = audioBuffer.sampleRate;
-    const originalLength = audioBuffer.length;
-    const duration = originalLength / originalRate;
-
-    // Mix down to mono if needed
-    let monoData;
-    if (numChannels === 1) {
-        monoData = audioBuffer.getChannelData(0);
-    } else {
-        monoData = new Float32Array(originalLength);
-        for (let ch = 0; ch < numChannels; ch++) {
-            const channelData = audioBuffer.getChannelData(ch);
-            for (let i = 0; i < originalLength; i++) {
-                monoData[i] += channelData[i] / numChannels;
-            }
-        }
-    }
-
-    // Resample to 16kHz using linear interpolation
-    const targetRate = 16000;
-    const targetLength = Math.floor(duration * targetRate);
-    const resampled = new Float32Array(targetLength);
-    const ratio = originalLength / targetLength;
-    for (let i = 0; i < targetLength; i++) {
-        const srcIdx = i * ratio;
-        const idx1 = Math.floor(srcIdx);
-        const idx2 = Math.min(idx1 + 1, originalLength - 1);
-        const frac = srcIdx - idx1;
-        resampled[i] = monoData[idx1] * (1 - frac) + monoData[idx2] * frac;
-    }
-
     onProgress(100, 'Audio extracted!');
-
-    await audioCtx.close();
-
-    return {
-        samples: resampled,
-        sampleRate: targetRate,
-    };
+    return { samples, sampleRate: SAMPLE_RATE };
 }
 
-// Fallback: capture audio from a video element using MediaRecorder
-async function captureAudioFromVideo(videoFile, onProgress) {
-    return new Promise((resolve, reject) => {
-        const video = document.createElement('video');
-        video.muted = true;   // Mute to avoid speaker feedback
-        video.playsInline = true;
-        video.preload = 'auto';
-        video.crossOrigin = 'anonymous';
+// An offline context decodes to its own sample rate. Unlike AudioContext, it
+// does not wait for a click first, so dropping a file on a fresh page works.
+function decodeAudio(arrayBuffer) {
+    return new OfflineAudioContext(1, 1, SAMPLE_RATE).decodeAudioData(arrayBuffer);
+}
+
+// Fallback: play the video and record its sound, without sending it to the speakers
+async function captureAudioFromVideo(videoFile, onProgress, signal) {
+    const unsupported = 'Could not extract audio from this file on this browser. '
+        + 'Try a different browser (Chrome on a computer supports the most formats).';
+    const video = document.createElement('video');
+    video.playsInline = true;
+    video.src = URL.createObjectURL(videoFile);
+    let audioCtx;
+    let recorder;
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort);
+    });
+    const orAbort = (promise) => Promise.race([promise, aborted]);
+
+    try {
+        await orAbort(new Promise((resolve, reject) => {
+            video.onloadedmetadata = resolve;
+            video.onerror = () => reject(new Error(unsupported));
+        }));
+        const duration = video.duration;
+        if (video.mozHasAudio === false || video.captureStream?.().getAudioTracks().length === 0) {
+            throw new Error('This video has no sound, so there is nothing to transcribe.');
+        }
+        if (!Number.isFinite(duration) || duration <= 0) throw new Error(unsupported);
+
+        // Not muted: a muted video is recorded as silence
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const output = audioCtx.createMediaStreamDestination();
+        audioCtx.createMediaElementSource(video).connect(output);
+        const mimeType = ['audio/webm;codecs=opus', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t));
+        recorder = new MediaRecorder(output.stream, { mimeType });
 
         const chunks = [];
-        let timeoutId;
-        let cleanup = () => {
-            clearTimeout(timeoutId);
-            video.remove();
-            URL.revokeObjectURL(video.src);
-        };
+        const recorded = new Promise((resolve, reject) => {
+            recorder.ondataavailable = (e) => chunks.push(e.data);
+            recorder.onstop = resolve;
+            recorder.onerror = () => reject(new Error(unsupported));
+            video.onerror = () => reject(new Error(unsupported));
+            video.onended = () => recorder.stop();
+            video.ontimeupdate = () => onProgress(30 + Math.round(video.currentTime / duration * 60),
+                `Playing the video to capture its audio: ${Math.floor(video.currentTime)}s of ${Math.ceil(duration)}s...`);
+        });
+        recorded.catch(() => {}); // Handled below, or no longer needed
 
-        video.onloadedmetadata = async () => {
-            const duration = video.duration;
-            if (!duration || !isFinite(duration) || duration <= 0) {
-                cleanup();
-                reject(new Error('Could not determine video duration'));
-                return;
-            }
+        // Browsers block sound until the user has clicked something
+        const started = Promise.all([audioCtx.resume(), video.play()]);
+        const blocked = new Promise((_, reject) => setTimeout(() => reject(new Error('blocked')), 5000));
+        try {
+            await orAbort(Promise.race([started, blocked]));
+        } catch (err) {
+            signal.throwIfAborted();
+            throw new Error('The browser blocked playback, which this file needs. '
+                + 'Click anywhere on the page, then choose the file again.');
+        }
+        recorder.start(1000);
+        await orAbort(recorded);
 
-            onProgress(40, 'Video loaded, capturing audio...');
-
-            try {
-                const audioCtx = await createActiveAudioContext();
-
-                // Some mobile browsers don't support createMediaElementSource
-                if (!audioCtx.createMediaElementSource) {
-                    cleanup();
-                    audioCtx.close();
-                    reject(new Error('createMediaElementSource not available on this browser'));
-                    return;
-                }
-
-                const source = audioCtx.createMediaElementSource(video);
-                const dest = audioCtx.createMediaStreamDestination();
-                source.connect(dest);
-
-                // Pick audio format supported by the browser
-                let mimeType = 'audio/webm';
-                if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
-                    mimeType = 'audio/webm;codecs=opus';
-                } else if (MediaRecorder.isTypeSupported('audio/mp4')) {
-                    mimeType = 'audio/mp4';
-                }
-
-                const recorder = new MediaRecorder(dest.stream, { mimeType });
-
-                recorder.ondataavailable = (e) => {
-                    if (e.data.size > 0) chunks.push(e.data);
-                };
-
-                recorder.onstop = async () => {
-                    clearTimeout(timeoutId);
-                    const recorded = new Blob(chunks, { type: mimeType });
-
-                    if (chunks.length === 0) {
-                        cleanup();
-                        audioCtx.close();
-                        reject(new Error('No audio data captured — video may have no audio track'));
-                        return;
-                    }
-
-                    onProgress(60, 'Decoding captured audio...');
-                    try {
-                        const buf = await recorded.arrayBuffer();
-                        // Ensure context is active before decode
-                        if (audioCtx.state === 'suspended') await audioCtx.resume();
-                        const decoded = await audioCtx.decodeAudioData(buf);
-                        cleanup();
-                        audioCtx.close();
-                        resolve(decoded);
-                    } catch (decodeErr) {
-                        cleanup();
-                        audioCtx.close();
-                        reject(new Error('Could not decode captured audio: ' + decodeErr.message));
-                    }
-                };
-
-                recorder.onerror = () => {
-                    cleanup();
-                    reject(new Error('MediaRecorder error during capture'));
-                };
-
-                recorder.start(1000); // Collect data every second
-                video.play().catch((playErr) => {
-                    cleanup();
-                    reject(new Error('Could not play video for capture: ' + playErr.message));
-                });
-
-                // Safety timeout: video duration + 30s buffer
-                timeoutId = setTimeout(() => {
-                    if (recorder.state === 'recording') {
-                        recorder.stop();
-                    }
-                }, (duration + 30) * 1000);
-
-                video.onended = () => {
-                    if (recorder.state === 'recording') {
-                        recorder.stop();
-                    }
-                };
-
-            } catch (err) {
-                cleanup();
-                reject(new Error('Capture setup failed: ' + err.message));
-            }
-        };
-
-        video.onerror = (e) => {
-            const mediaError = video.error;
-            const msg = mediaError
-                ? `Code ${mediaError.code}: ${mediaError.message}`
-                : 'Could not load video for audio capture';
-            reject(new Error(msg));
-        };
-
-        video.src = URL.createObjectURL(videoFile);
-    });
+        try {
+            return await decodeAudio(await new Blob(chunks, { type: mimeType }).arrayBuffer());
+        } catch {
+            throw new Error(unsupported);
+        }
+    } finally {
+        signal.removeEventListener('abort', onAbort);
+        video.ontimeupdate = null;
+        video.onended = null;
+        video.pause();
+        if (recorder?.state === 'recording') recorder.stop();
+        audioCtx?.close();
+        URL.revokeObjectURL(video.src);
+    }
 }
 
 // ─── Pipeline: AI Transcription ──────────────────────────────────────────────
 
-async function transcribeAudio(audioData) {
+async function transcribeAudio(audioData, signal) {
     const load = async (device) => {
         setStatus('loading-model', 0, 'Loading AI model (Whisper tiny)...');
         const loaded = await loadTranscriber(device, ({ loaded, total }) => {
             const mb = (bytes) => Math.round(bytes / 1e6);
             setStatus('loading-model', Math.round(loaded / total * 30) || 0,
                 `Loading AI model: ${mb(loaded)} of ${mb(total)} MB...`);
-        });
+        }, signal);
         updateRuntimeBadge(device);
         return loaded;
     };
@@ -590,10 +480,11 @@ async function transcribeAudio(audioData) {
     };
     try {
         const device = await detectDevice();
+        signal.throwIfAborted();
         try {
             model = await load(device);
         } catch (err) {
-            if (device === 'wasm') throw err;
+            if (device === 'wasm' || signal.aborted) throw err;
             await useBackup(err);
         }
     } catch (err) {
@@ -602,11 +493,11 @@ async function transcribeAudio(audioData) {
     }
     const transcribe = async (data) => {
         try {
-            return await model.run(data);
+            return await model.run(data, signal);
         } catch (err) {
-            if (model.device === 'wasm') throw err;
+            if (model.device === 'wasm' || signal.aborted) throw err;
             await useBackup(err);
-            return model.run(data);
+            return model.run(data, signal);
         }
     };
 
@@ -665,29 +556,14 @@ async function transcribeAudio(audioData) {
     }
 }
 
-// ─── Estimate Audio Duration ─────────────────────────────────────────────────
-
-async function estimateAudioDuration(blob) {
-    return new Promise((resolve) => {
-        const audio = new Audio();
-        audio.onloadedmetadata = () => {
-            resolve(audio.duration);
-            URL.revokeObjectURL(audio.src);
-        };
-        audio.onerror = () => {
-            // Fallback: estimate from WAV header
-            blob.arrayBuffer().then(buf => {
-                const duration = estimateDurationFromWav(buf);
-                resolve(Math.round(duration) || 0);
-            }).catch(() => resolve(0));
-        };
-        audio.src = URL.createObjectURL(blob);
-    });
-}
-
 // ─── Main Pipeline ───────────────────────────────────────────────────────────
 
+let job = null; // AbortController of the file being processed
+
 async function runPipeline(videoFile) {
+    job?.abort(); // A new file replaces the one in progress
+    job = new AbortController();
+    const { signal } = job;
     hideError();
     state.videoFile = videoFile;
 
@@ -695,13 +571,15 @@ async function runPipeline(videoFile) {
         // Step 1: Extract audio
         setStatus('extracting', 0, 'Decoding video audio...');
         const audioData = await extractAudio(videoFile, (pct, label) => {
-            setStatus('extracting', pct, label);
-        });
+            if (!signal.aborted) setStatus('extracting', pct, label);
+        }, signal);
+        signal.throwIfAborted();
 
         state.audioBlob = audioData;
 
         // Step 2: Transcribe
-        const result = await transcribeAudio(audioData);
+        const result = await transcribeAudio(audioData, signal);
+        signal.throwIfAborted();
 
         state.transcription = result;
         state.subtitles = result.subtitles;
@@ -720,6 +598,7 @@ async function runPipeline(videoFile) {
         renderResults();
 
     } catch (err) {
+        if (signal.aborted) return; // Cancelled, or replaced by another file
         console.error('Pipeline error:', err);
         showError(`Something went wrong: ${err.message || 'Unknown error'}`);
     }
@@ -815,9 +694,11 @@ function updateExportButtons() {
 
     // Update download href
     const blob = new Blob([content], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    dom.downloadBtn.href = url;
-    dom.downloadBtn.download = `subtitles.${format}`;
+    URL.revokeObjectURL(dom.downloadBtn.href);
+    dom.downloadBtn.href = URL.createObjectURL(blob);
+    // Players find subtitles that share the video's name
+    const name = state.videoFile?.name.replace(/\.[^.]+$/, '') || 'subtitles';
+    dom.downloadBtn.download = `${name}.${format}`;
 
     // Copy button copies content
     dom.copyBtn.dataset.content = content;
@@ -900,6 +781,8 @@ dom.copyBtn.addEventListener('click', async () => {
     }
 });
 
+dom.cancelBtn.addEventListener('click', resetAll);
+
 // Clear / start over
 dom.clearBtn.addEventListener('click', () => {
     resetAll();
@@ -974,122 +857,17 @@ async function handleUrl(url) {
     }
 }
 
-// ─── Sample Video Generation ─────────────────────────────────────────────────
+// ─── Sample Video ────────────────────────────────────────────────────────────
 
-async function generateSampleAudio() {
+async function loadSample() {
     hideError();
-    dom.dropText.textContent = '🎵 Generating sample audio...';
-
     try {
-        const sampleRate = 16000;
-        const duration = 6;
-        const length = sampleRate * duration;
-        const offlineCtx = new OfflineAudioContext(1, length, sampleRate);
-
-        // Generate a tone sequence that sounds speech-like
-        // The tones create distinct formants at different frequencies
-        const osc = offlineCtx.createOscillator();
-        const gain = offlineCtx.createGain();
-        const now = offlineCtx.currentTime;
-
-        osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(180, now);       // Baseline (vowel-like)
-        osc.frequency.linearRampToValueAtTime(280, now + 0.5);
-        osc.frequency.linearRampToValueAtTime(200, now + 1.0);
-        osc.frequency.linearRampToValueAtTime(350, now + 1.5);
-        osc.frequency.linearRampToValueAtTime(250, now + 2.0);
-        osc.frequency.linearRampToValueAtTime(400, now + 2.5);
-        osc.frequency.linearRampToValueAtTime(300, now + 3.0);
-        osc.frequency.linearRampToValueAtTime(500, now + 3.5);
-        osc.frequency.linearRampToValueAtTime(220, now + 4.0);
-        osc.frequency.linearRampToValueAtTime(380, now + 4.5);
-        osc.frequency.linearRampToValueAtTime(450, now + 5.0);
-        osc.frequency.linearRampToValueAtTime(200, now + 5.5);
-
-        // Envelope: gentle attack/decay on each syllable
-        gain.gain.setValueAtTime(0, now);
-        gain.gain.linearRampToValueAtTime(0.4, now + 0.05);
-        gain.gain.setValueAtTime(0.35, now + 0.4);
-        gain.gain.linearRampToValueAtTime(0, now + 0.55);
-        gain.gain.setValueAtTime(0.4, now + 0.7);
-        gain.gain.linearRampToValueAtTime(0, now + 0.9);
-        gain.gain.setValueAtTime(0.35, now + 1.1);
-        gain.gain.linearRampToValueAtTime(0, now + 1.3);
-        gain.gain.setValueAtTime(0.4, now + 1.5);
-        gain.gain.linearRampToValueAtTime(0, now + 1.7);
-        // ... continue pulsations for 6 seconds
-        for (let t = 1.8; t < duration; t += 0.55) {
-            gain.gain.setValueAtTime(0.35, now + t);
-            gain.gain.linearRampToValueAtTime(0, now + t + 0.25);
-        }
-
-        osc.connect(gain);
-        gain.connect(offlineCtx.destination);
-        osc.start(now);
-        osc.stop(now + duration);
-
-        const renderedBuffer = await offlineCtx.startRendering();
-        const audioData = renderedBuffer.getChannelData(0);
-
-        // Encode as WAV
-        const wavBuffer = encodeWav(audioData, sampleRate);
-        const blob = new Blob([wavBuffer], { type: 'audio/wav' });
-
-        const filename = 'sample-audio.wav';
-        const file = new File([blob], filename, { type: 'audio/wav' });
-
-        dom.dropText.textContent = '🎵 Sample audio generated (6s)';
-        runPipeline(file);
-
+        const response = await fetch(new URL('assets/sample.mp4', import.meta.url));
+        if (!response.ok) throw new Error(`Server returned ${response.status}`);
+        handleFile(new File([await response.blob()], 'sample.mp4', { type: 'video/mp4' }));
     } catch (err) {
-        console.error('Sample generation error:', err);
-        showError(`Could not generate sample audio: ${err.message}. Try uploading a file instead.`);
-    }
-}
-
-function encodeWav(samples, sampleRate) {
-    const numChannels = 1;
-    const bitsPerSample = 16;
-    const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
-    const blockAlign = numChannels * (bitsPerSample / 8);
-    const dataSize = samples.length * (bitsPerSample / 8);
-    const bufferSize = 44 + dataSize;
-    const buffer = new ArrayBuffer(bufferSize);
-    const view = new DataView(buffer);
-
-    // RIFF header
-    writeString(view, 0, 'RIFF');
-    view.setUint32(4, bufferSize - 8, true);
-    writeString(view, 8, 'WAVE');
-
-    // fmt chunk
-    writeString(view, 12, 'fmt ');
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);           // PCM
-    view.setUint16(22, numChannels, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, byteRate, true);
-    view.setUint16(32, blockAlign, true);
-    view.setUint16(34, bitsPerSample, true);
-
-    // data chunk
-    writeString(view, 36, 'data');
-    view.setUint32(40, dataSize, true);
-
-    // Write samples (16-bit PCM)
-    let offset = 44;
-    for (let i = 0; i < samples.length; i++) {
-        const s = Math.max(-1, Math.min(1, samples[i]));
-        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-        offset += 2;
-    }
-
-    return buffer;
-}
-
-function writeString(view, offset, str) {
-    for (let i = 0; i < str.length; i++) {
-        view.setUint8(offset + i, str.charCodeAt(i));
+        console.error('Sample error:', err);
+        showError(`Could not load the sample: ${err.message}. Try uploading a file instead.`);
     }
 }
 
@@ -1121,6 +899,7 @@ function handleFile(file) {
 // ─── Reset ───────────────────────────────────────────────────────────────────
 
 function resetAll() {
+    job?.abort();
     state.videoFile = null;
     state.audioBlob = null;
     state.transcription = null;
@@ -1174,13 +953,13 @@ document.addEventListener('DOMContentLoaded', () => {
     // ─── Sample button handler ──────────────────────────────────────────
     dom.sampleBtn.addEventListener('click', (e) => {
         e.preventDefault();
-        generateSampleAudio();
+        loadSample();
     });
 
     // ─── Sample URL link in hint text ───────────────────────────────────
     dom.sampleUrlLink.addEventListener('click', (e) => {
         e.preventDefault();
-        generateSampleAudio();
+        loadSample();
     });
 
     detectDevice().then(updateRuntimeBadge);
