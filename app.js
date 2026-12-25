@@ -178,39 +178,69 @@ function estimateDurationFromWav(buffer) {
     return denom > 0 ? dataBytes / denom : 0;
 }
 
-let pipeline;
+const isAndroid = /android/i.test(navigator.userAgent);
 
-async function loadTransformers() {
-    if (pipeline) return;
-    const mod = await import('https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2');
-    pipeline = mod.pipeline;
-
-    // Configure backend for optimal performance
-    if (mod.env.backends) {
-        mod.env.backends.onnx = mod.env.backends.onnx || {};
-
-        const isAndroid = /android/i.test(navigator.userAgent);
-        const hasWebGPU = !!(navigator.gpu && typeof navigator.gpu === 'object');
-        const useWasm = isAndroid || !hasWebGPU;
-
-        if (useWasm) {
-            // Multi-threaded WASM requires SharedArrayBuffer (cross-origin isolation
-            // or Chrome's relaxed COOP/COEP). GitHub Pages doesn't set isolation
-            // headers, so try it — threads silently degrade to 1 if unavailable.
-            const threads = (typeof SharedArrayBuffer !== 'undefined')
-                ? navigator.hardwareConcurrency || 4
-                : 1;
-
-            mod.env.backends.onnx.wasm = {
-                numThreads: threads,
-                wasmPaths: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2/dist/',
-            };
-
-            if (isAndroid) {
-                mod.env.useBrowserCache = false;
-            }
-        }
+// Which device can run the model: 'webgpu' needs a real GPU, not just the API
+async function detectDevice() {
+    if (isAndroid) return 'wasm'; // The larger GPU model runs out of memory on phones
+    try {
+        const adapter = await navigator.gpu?.requestAdapter();
+        return adapter && !adapter.info?.isFallbackAdapter ? 'webgpu' : 'wasm';
+    } catch {
+        return 'wasm';
     }
+}
+
+let transcriber = null; // Kept for the next file
+
+// Start Whisper in a worker. A device that failed can leave the library broken,
+// so every attempt gets a new worker.
+async function loadTranscriber(device, onProgress) {
+    if (transcriber?.device === device) return transcriber;
+    transcriber?.stop();
+    transcriber = null;
+
+    const worker = new Worker(new URL('whisper-worker.js', import.meta.url), { type: 'module' });
+    const request = (message, stallMs) => new Promise((resolve, reject) => {
+        // Give up when nothing has happened for a while, not when a download is slow
+        let timer;
+        const restartTimer = () => {
+            clearTimeout(timer);
+            if (stallMs) timer = setTimeout(() => finish(reject, new Error('Loading timed out. '
+                + 'Check your connection. If it is fine, this device may not have enough memory: '
+                + 'try a desktop browser.')), stallMs);
+        };
+        const finish = (settle, value) => {
+            clearTimeout(timer);
+            settle(value);
+        };
+        worker.onmessage = ({ data }) => {
+            if (data.type === 'progress') {
+                restartTimer();
+                onProgress(data);
+            } else if (data.type === 'error') {
+                finish(reject, new Error(data.message));
+            } else {
+                finish(resolve, data);
+            }
+        };
+        worker.onerror = (e) => finish(reject, new Error(e.message || 'The AI worker could not start'));
+        restartTimer();
+        worker.postMessage(message);
+    });
+
+    try {
+        await request({ type: 'load', device, useCache: !isAndroid }, 120000);
+    } catch (err) {
+        worker.terminate();
+        throw err;
+    }
+    transcriber = {
+        device,
+        run: async (samples) => (await request({ type: 'run', samples })).chunks,
+        stop: () => worker.terminate(),
+    };
+    return transcriber;
 }
 
 // ─── State ───────────────────────────────────────────────────────────────────
@@ -266,63 +296,13 @@ const dom = {
 
 // ─── Runtime Detection ───────────────────────────────────────────────────────
 
-function detectRuntime() {
-    try {
-        const info = {
-            gpu: !!(navigator.gpu && typeof navigator.gpu === 'object'),
-            model: 'whisper-tiny.en',
-            audio: 'native decode',
-        };
-
-        const isAndroid = /android/i.test(navigator.userAgent);
-        const hasSAB = typeof SharedArrayBuffer !== 'undefined';
-
-        if (isAndroid) {
-            info.backend = hasSAB
-                ? 'WASM (CPU, ' + (navigator.hardwareConcurrency || 4) + ' threads)'
-                : 'WASM (CPU, single-thread)';
-        } else if (info.gpu) {
-            info.backend = 'WebGPU (GPU)';
-        } else {
-            info.backend = hasSAB
-                ? 'WASM (CPU, ' + (navigator.hardwareConcurrency || 4) + ' threads)'
-                : 'WASM (CPU, single-thread)';
-        }
-
-        return info;
-    } catch (e) {
-        console.warn('Runtime detection failed:', e);
-        return { backend: 'WASM (CPU)', gpu: false, model: 'whisper-tiny.en', audio: 'native decode' };
-    }
-}
-
-function updateRuntimeBadge(info) {
-    try {
-        const badge = document.getElementById('runtime-badge');
-        const footer = document.getElementById('runtime-footer');
-        if (!badge && !footer) return;
-
-        const isMulti = info.backend.includes('threads');
-        const label = info.gpu
-            ? '⚡ WebGPU'
-            : '⚡ WASM' + (isMulti ? ' (MT)' : '');
-        const title = info.backend + ' · ' + info.model + ' · audio: ' + info.audio;
-
-        if (badge) {
-            badge.textContent = label;
-            badge.title = title;
-            // Add visual hint for accelerated backend
-            badge.style.borderColor = info.gpu
-                ? 'rgba(52,211,153,.3)'
-                : 'var(--border)';
-        }
-        if (footer) {
-            footer.textContent = '🧠 ' + info.backend;
-            footer.title = title;
-        }
-    } catch (e) {
-        console.warn('Badge update failed:', e);
-    }
+function updateRuntimeBadge(device) {
+    const isGpu = device === 'webgpu';
+    const badge = $('runtime-badge');
+    badge.textContent = isGpu ? '⚡ WebGPU' : '⚡ WASM';
+    badge.title = `Whisper runs on your ${isGpu ? 'graphics card' : 'processor'}`;
+    badge.style.borderColor = isGpu ? 'rgba(52,211,153,.3)' : '';
+    $('runtime-footer').textContent = isGpu ? '🧠 WebGPU (GPU)' : '🧠 WASM (CPU)';
 }
 
 // ─── UI Helpers ──────────────────────────────────────────────────────────────
@@ -402,20 +382,12 @@ async function extractAudio(videoFile, onProgress) {
         if (!audioBuffer || audioBuffer.length === 0) {
             throw new Error('Decoded audio buffer is empty');
         }
-        // Update runtime info: native decode succeeded
-        const info = detectRuntime();
-        info.audio = 'native decode';
-        updateRuntimeBadge(info);
     } catch (decodeErr) {
         console.warn('decodeAudioData failed, trying MediaRecorder fallback:', decodeErr.message);
         onProgress(30, 'Playing video to capture audio...');
         // Strategy 2: play video through a <video> element and capture via MediaRecorder
         try {
             audioBuffer = await captureAudioFromVideo(videoFile, onProgress);
-            // Update runtime info: used MediaRecorder fallback
-            const info = detectRuntime();
-            info.audio = 'MediaRecorder capture';
-            updateRuntimeBadge(info);
         } catch (captureErr) {
             console.error('MediaRecorder fallback also failed:', captureErr);
             // Strategy 3: last resort — try decodeAudioData on just the audio
@@ -598,72 +570,45 @@ async function captureAudioFromVideo(videoFile, onProgress) {
 
 // ─── Pipeline: AI Transcription ──────────────────────────────────────────────
 
-// Timeout a promise after `ms` milliseconds with a custom error
-function withTimeout(promise, ms, timeoutMsg) {
-    let timer;
-    const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(timeoutMsg)), ms);
-    });
-    return Promise.race([
-        promise.finally(() => clearTimeout(timer)),
-        timeout,
-    ]);
-}
+async function transcribeAudio(audioData) {
+    const load = async (device) => {
+        setStatus('loading-model', 0, 'Loading AI model (Whisper tiny)...');
+        const loaded = await loadTranscriber(device, ({ loaded, total }) => {
+            const mb = (bytes) => Math.round(bytes / 1e6);
+            setStatus('loading-model', Math.round(loaded / total * 30) || 0,
+                `Loading AI model: ${mb(loaded)} of ${mb(total)} MB...`);
+        });
+        updateRuntimeBadge(device);
+        return loaded;
+    };
 
-async function transcribeAudio(audioData, onProgress) {
-    onProgress(5, 'Loading AI model (Whisper tiny)...');
-    setStatus('loading-model', 5, 'Downloading AI model (~40MB, cached after first use)...');
-
-    await loadTransformers();
-
-    // Re-detect backend now that Transformers.js is loaded (may have selected WebGPU vs WASM)
+    // A GPU can fail while loading or later on, so WASM is always the backup
+    let model;
+    const useBackup = async (err) => {
+        console.warn('WebGPU failed, using WASM instead:', err);
+        model = await load('wasm');
+    };
     try {
-        updateRuntimeBadge(detectRuntime());
-    } catch (e) {
-        // Non-critical
+        const device = await detectDevice();
+        try {
+            model = await load(device);
+        } catch (err) {
+            if (device === 'wasm') throw err;
+            await useBackup(err);
+        }
+    } catch (err) {
+        console.error('Model load error:', err);
+        throw new Error(`Failed to load the AI model. ${err.message}`);
     }
-
-    onProgress(30, 'Initializing transcription pipeline...');
-
-    let pipe;
-    try {
-        // Show which model file is being loaded for visibility
-        let lastFile = '';
-        let downloadStart = Date.now();
-        pipe = await withTimeout(
-            pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny.en', {
-                progress_callback: (progress) => {
-                    if (progress.status === 'progress' && progress.file) {
-                        if (progress.file !== lastFile) {
-                            lastFile = progress.file;
-                            downloadStart = Date.now();
-                        }
-                        const percent = 30 + Math.round(progress.progress * 40);
-                        const elapsed = Math.round((Date.now() - downloadStart) / 1000);
-                        setStatus('loading-model', percent,
-                            `Loading ${progress.file}... (${elapsed}s)`);
-                    }
-                    console.log('[Transformers]', progress.status, progress.file || '');
-                },
-            }),
-            120000,
-            'Loading the AI model timed out. '
-            + 'This device may not have enough memory for the Whisper model. '
-            + 'Try a desktop browser instead.'
-        );
-    } catch (loadErr) {
-        console.error('Pipeline init error:', loadErr);
-        throw new Error('Failed to load the AI model. '
-            + (loadErr.message?.includes('timed out')
-                ? 'This device may not have enough memory. Try a desktop browser.'
-                : loadErr.message));
-    }
-
-    // ── Manual chunking with yield between chunks ──
-    // The single pipe() call with chunk_length_s blocks the main thread,
-    // preventing any DOM repaints — so progress never shows and the page
-    // appears frozen. Instead we split the audio manually, process each
-    // chunk individually, and yield to the browser between them.
+    const transcribe = async (data) => {
+        try {
+            return await model.run(data);
+        } catch (err) {
+            if (model.device === 'wasm') throw err;
+            await useBackup(err);
+            return model.run(data);
+        }
+    };
 
     const sampleRate = audioData.sampleRate;
     const samples = audioData.samples;
@@ -680,14 +625,7 @@ async function transcribeAudio(audioData, onProgress) {
                     `Transcribing ${Math.floor(startSec)}s of ${Math.ceil(duration)}s (~${remEst}s remaining)...`);
             }
 
-            // Yield to browser so DOM repaints with real progress
-            await new Promise(r => setTimeout(r, 10));
-
-            const result = await pipe(data, {
-                // No internal chunking — we already chunked manually
-                return_timestamps: true,
-            });
-            return result.chunks;
+            return transcribe(data);
         });
 
         setStatus('transcribing', 100, 'Transcription complete!');
@@ -723,7 +661,7 @@ async function transcribeAudio(audioData, onProgress) {
         };
     } catch (chunkErr) {
         console.error('Chunk transcription error:', chunkErr);
-        throw new Error('Transcription failed during chunk processing: ' + chunkErr.message);
+        throw new Error('Transcription failed: ' + chunkErr.message);
     }
 }
 
@@ -763,9 +701,7 @@ async function runPipeline(videoFile) {
         state.audioBlob = audioData;
 
         // Step 2: Transcribe
-        const result = await transcribeAudio(audioData, (pct, label) => {
-            setStatus('transcribing', pct, label);
-        });
+        const result = await transcribeAudio(audioData);
 
         state.transcription = result;
         state.subtitles = result.subtitles;
@@ -1247,12 +1183,7 @@ document.addEventListener('DOMContentLoaded', () => {
         generateSampleAudio();
     });
 
-    // Detect and display runtime backend info
-    try {
-        updateRuntimeBadge(detectRuntime());
-    } catch (e) {
-        console.warn('Could not update runtime badge:', e);
-    }
+    detectDevice().then(updateRuntimeBadge);
 
     resetAll();
 });

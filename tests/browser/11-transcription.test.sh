@@ -19,6 +19,14 @@ transcribe() {
     agent-browser open "$BASE_URL/index.html"
     agent-browser wait --load networkidle
     sleep 2
+    if [ "${1:-}" = "broken-gpu" ]; then
+        # Pretend there is a GPU, then fail when the worker is asked to use it
+        agent-browser eval "(() => { Object.defineProperty(navigator, 'gpu', { configurable: true, value: { requestAdapter: async () => ({ info: {} }) } }); const Real = window.Worker; window.Worker = class extends Real { postMessage(m) { if (m.device === 'webgpu') { window.gpuTried = true; this.dispatchEvent(new MessageEvent('message', { data: { type: 'error', message: 'Broken GPU' } })); } else super.postMessage(m); } }; return true; })()"
+    fi
+    # The longest time the page was frozen
+    agent-browser eval "window.longestFreeze = 0; window.lastTick = performance.now(); setInterval(() => { const now = performance.now(); window.longestFreeze = Math.max(window.longestFreeze, now - window.lastTick); window.lastTick = now; }, 50); true"
+    # The highest progress shown, to check the bar never passes 100%
+    agent-browser eval "window.maxProgress = 0; new MutationObserver(() => { window.maxProgress = Math.max(window.maxProgress, parseFloat(document.getElementById('progress-bar').style.width)); }).observe(document.getElementById('progress-bar'), { attributes: true }); true"
     agent-browser click "#url-input" # Browsers block audio until the user interacts
     agent-browser upload "#file-input" "$CLIP"
     for try in $(seq 1 90); do
@@ -61,6 +69,19 @@ agent-browser eval "(() => { const i = document.querySelector('.subtitle-text');
 sleep 1
 check "Edits reach the video captions" \
     "document.getElementById('subtitle-track').track.cues[0].text === 'Edited line'"
+
+check "Page never freezes for long" "window.longestFreeze < 1500"
+check "Progress stays between 0 and 100%" "window.maxProgress > 0 && window.maxProgress <= 100"
+
+echo "   ── GPU that does not work ──"
+if ! transcribe broken-gpu && ! transcribe broken-gpu; then
+    agent-browser screenshot "$SCREENSHOTS/02-failed-gpu.png"
+    echo "   ❌ FAIL: Did not fall back to WASM"
+    exit 1
+fi
+check "GPU was tried first" "window.gpuTried === true"
+check "Badge shows the device that was used" \
+    "document.getElementById('runtime-badge').textContent.includes('WASM')"
 
 echo ""
 echo "✅ TEST 11 PASSED — Real transcription verified"
