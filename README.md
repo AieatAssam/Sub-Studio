@@ -108,7 +108,8 @@ tests/
 ├── unit/              # Node.js .mjs files — pure function testing
 │   ├── time-format.test.mjs
 │   ├── subtitle-generators.test.mjs
-│   └── file-validation.test.mjs
+│   ├── file-validation.test.mjs
+│   └── window-transcription.test.mjs
 ├── browser/           # agent-browser shell scripts — DOM + interaction testing
 │   ├── 01-initial-state.test.sh
 │   ├── 02-file-validation.test.sh
@@ -119,7 +120,8 @@ tests/
 │   ├── 07-state-transitions.test.sh
 │   ├── 08-responsive-layout.test.sh
 │   ├── 09-error-modes.test.sh
-│   └── 10-url-and-sample.test.sh
+│   ├── 10-url-and-sample.test.sh
+│   └── 11-transcription.test.sh
 ├── fixtures/          # Short test videos & invalid files
 ├── run-all.sh         # Test harness
 └── screenshots/       # Captured during runs
@@ -160,7 +162,7 @@ The original SubStudio used FFmpeg.wasm, which required `SharedArrayBuffer` and 
 
 Transformers.js compiles Hugging Face models to ONNX format and runs them through ONNX Runtime Web. The Whisper tiny.en model is an INT8-quantized ~40MB neural network with approximately 39 million parameters. Loading it triggers a download from the Hugging Face CDN (cached in IndexedDB forever after), then the browser's WebGPU API — if available — dispatches matrix multiplications to the local GPU.
 
-When WebGPU is unavailable, it falls back to WASM with SIMD, running the same neural network on the CPU at roughly one-third the speed. The audio is chunked into 30-second windows with 5-second overlap, which means a 90-minute lecture is processed as 180 overlapping segments, each one running through the full 39-million-parameter transformer.
+When WebGPU is unavailable, it falls back to WASM with SIMD, running the same neural network on the CPU at roughly one-third the speed. The audio is processed in windows of up to 30 seconds. Each one starts where the last finished line ended, so lines are not repeated or cut in half. A 90-minute lecture takes roughly 200 windows, each one running through the full 39-million-parameter transformer.
 
 ### Synthesizing test data from nothing
 
@@ -182,13 +184,13 @@ Export format switching updates three things simultaneously: the timestamp forma
 
 ### Testing a browser-only audio pipeline in CI
 
-The full pipeline (native audio extraction → Whisper → subtitle generation) requires WebGPU, ~40MB of model weights, and browser-level WASM support — none of which is available in typical CI runners. The test strategy splits into three layers:
+The full pipeline (native audio extraction → Whisper → subtitle generation) needs ~40MB of model weights and browser-level WASM support. The test strategy splits into three layers:
 
 1. **Unit tests** (Node.js, zero browser) test every pure formatting and validation function with 130+ assertions. These run in milliseconds.
 2. **Browser DOM tests** (`agent-browser`) verify that every UI element exists, every state transition renders correctly, and every interaction produces the expected DOM mutation. These run headless Playwright.
-3. **Pipeline integration** is tested via the "Try sample" path — which generates audio entirely within the browser's Web Audio API, feeds it through the real Whisper pipeline, and renders results. This works wherever the end user's browser works, which is the final arbiter anyway.
+3. **Pipeline integration** (`11-transcription`) cuts a 40-second clip from the demo video and runs it through the real library and model on WASM. It needs `ffmpeg` and network access.
 
-The 10 browser tests capture screenshots at every significant visual state. These images serve as both documentation and regression detection — a layout change that shifts a button by 2 pixels is immediately visible.
+The 11 browser tests capture screenshots at every significant visual state. These images serve as both documentation and regression detection — a layout change that shifts a button by 2 pixels is immediately visible.
 
 ---
 

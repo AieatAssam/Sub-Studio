@@ -81,6 +81,89 @@ function parseWhisperChunks(chunks) {
     })).filter(s => s.text.length > 0);
 }
 
+// Transcribe media of any length in windows of up to 30s (Whisper's limit).
+// Each window starts where the last finished line ended, so nothing overlaps
+// and a line cut off by the window edge is heard again in full.
+// runWindow(samples, startSec) resolves to Whisper chunks timed from startSec.
+async function transcribeWindows(samples, sampleRate, runWindow) {
+    const windowSec = 30;
+    const minAdvance = 1;
+    const leadIn = 0.2; // Line ends are approximate: do not clip the next word
+    const total = samples.length / sampleRate;
+    const cues = [];
+
+    const peak = (from, to) => {
+        let max = 0;
+        const last = Math.min(samples.length, Math.ceil(to * sampleRate));
+        for (let i = Math.floor(from * sampleRate); i < last; i++) {
+            max = Math.max(max, Math.abs(samples[i]));
+        }
+        return max;
+    };
+    const loudest = peak(0, total);
+    const isQuiet = (from, to) => peak(from, to) < loudest * 0.01;
+    const isSilenceMarker = (text) => /^\s*\[\s*(BLANK_AUDIO|Silence)\s*\]\s*$/i.test(text);
+
+    let offset = 0;
+    while (offset < total) {
+        // Skip near-silence: Whisper invents text for it
+        while (offset > 0 && offset < total && isQuiet(offset, offset + 0.1)) {
+            offset += 0.1;
+        }
+        if (offset >= total) break;
+
+        const windowStart = Math.max(0, offset - leadIn);
+        const windowEnd = Math.min(windowStart + windowSec, total);
+        const isFinal = windowEnd >= total;
+        const first = Math.floor(windowStart * sampleRate);
+        const data = samples.slice(first, first + windowSec * sampleRate);
+        const segments = (await runWindow(data, windowStart) || [])
+            .map(c => ({
+                start: windowStart + (c.timestamp?.[0] ?? 0),
+                end: c.timestamp?.[1] == null ? null : windowStart + c.timestamp[1],
+                text: c.text || '',
+            }))
+            // Drop lines past the audio, and lead-in the previous window covered
+            .filter(s => s.text.trim() && s.start < windowEnd
+                && (offset === 0 || s.end === null || s.end > offset + 0.05));
+
+        // The window edge cut the last line off: leave it for the next window
+        const last = segments[segments.length - 1];
+        const isCut = !isFinal && last && (last.end === null || last.end > windowEnd - 0.5);
+        const retryLast = isCut && last.start - offset >= minAdvance;
+        if (retryLast) segments.pop();
+
+        let lineEnd = offset;
+        segments.forEach((s, i) => {
+            const start = Math.max(s.start, lineEnd);
+            const end = Math.min(s.end ?? segments[i + 1]?.start ?? windowEnd, windowEnd);
+            if (isSilenceMarker(s.text)) {
+                lineEnd = Math.max(end, lineEnd);
+            } else if (end > start) {
+                cues.push({ timestamp: [start, end], text: s.text });
+                lineEnd = end;
+            } else if (cues.length) {
+                cues[cues.length - 1].text += ` ${s.text.trim()}`; // No time of its own
+            } else {
+                lineEnd = Math.min(start + minAdvance, windowEnd);
+                cues.push({ timestamp: [start, lineEnd], text: s.text });
+            }
+        });
+
+        if (retryLast) {
+            offset = Math.max(last.start, lineEnd);
+        } else if (isCut || segments.length === 0) {
+            offset = windowEnd;
+        } else if (isFinal && (total - lineEnd < 1.5 || isQuiet(lineEnd, total))) {
+            break; // Only a short or silent ending is left
+        } else {
+            offset = Math.max(lineEnd, offset + minAdvance);
+        }
+    }
+
+    return cues;
+}
+
 function estimateDurationFromWav(buffer) {
     if (!buffer || buffer.byteLength < 44) return 0;
     const view = new DataView(buffer);
@@ -99,7 +182,7 @@ let pipeline;
 
 async function loadTransformers() {
     if (pipeline) return;
-    const mod = await import('https://esm.sh/@xenova/transformers@2.17.2');
+    const mod = await import('https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2');
     pipeline = mod.pipeline;
 
     // Configure backend for optimal performance
@@ -586,80 +669,26 @@ async function transcribeAudio(audioData, onProgress) {
     const samples = audioData.samples;
     const duration = samples.length / sampleRate;
 
-    // Build chunks: 30s windows stepping by 25s (5s overlap, matching stride)
-    const chunkSize = 30 * sampleRate;
-    const stepSize = 25 * sampleRate;
-    const chunks = [];
-    if (samples.length <= chunkSize) {
-        chunks.push({ data: samples, offsetSec: 0 });
-    } else {
-        for (let offset = 0; offset < samples.length; offset += stepSize) {
-            const end = Math.min(offset + chunkSize, samples.length);
-            // For the last chunk, slide back to get a full 30s window
-            const actualOffset = (end - offset < chunkSize && offset > 0)
-                ? Math.max(0, samples.length - chunkSize)
-                : offset;
-            const actualEnd = Math.min(actualOffset + chunkSize, samples.length);
-            if (!chunks.length || actualOffset !== chunks[chunks.length - 1].offsetSec * sampleRate) {
-                chunks.push({
-                    data: samples.slice(actualOffset, actualEnd),
-                    offsetSec: actualOffset / sampleRate,
-                });
-            }
-        }
-    }
-
-    const totalChunks = chunks.length;
-    let perChunkAvg = 0;
-
-    setStatus('transcribing', 30,
-        `Transcribing chunk 1 of ${totalChunks}...`);
-
-    let allRaw = [];
+    setStatus('transcribing', 30, 'Transcribing...');
 
     try {
-        for (let i = 0; i < totalChunks; i++) {
-            const pct = 30 + Math.round(((i + 1) / totalChunks) * 58);
+        const startedAt = Date.now();
+        const allRaw = await transcribeWindows(samples, sampleRate, async (data, startSec) => {
+            if (startSec > 0) {
+                const remEst = Math.round((Date.now() - startedAt) / 1000 / startSec * (duration - startSec));
+                setStatus('transcribing', 30 + Math.round((startSec / duration) * 58),
+                    `Transcribing ${Math.floor(startSec)}s of ${Math.ceil(duration)}s (~${remEst}s remaining)...`);
+            }
 
             // Yield to browser so DOM repaints with real progress
             await new Promise(r => setTimeout(r, 10));
 
-            const chunkStart = Date.now();
-            const result = await pipe(chunks[i].data, {
+            const result = await pipe(data, {
                 // No internal chunking — we already chunked manually
                 return_timestamps: true,
             });
-            const chunkElapsed = (Date.now() - chunkStart) / 1000;
-            perChunkAvg = perChunkAvg > 0
-                ? (perChunkAvg * i + chunkElapsed) / (i + 1)
-                : chunkElapsed;
-
-            // Adjust chunk timestamps to global timeline and filter overlap
-            const offset = chunks[i].offsetSec;
-
-            if (result.chunks) {
-                for (const c of result.chunks) {
-                    const start = (c.timestamp?.[0] ?? 0) + offset;
-                    const end = (c.timestamp?.[1] ?? start + 2) + offset;
-                    // Skip segments in the overlap with the previous chunk
-                    if (i > 0 && start < offset + 1.5) continue;
-                    allRaw.push({
-                        timestamp: [start, end],
-                        text: c.text || '',
-                    });
-                }
-            }
-
-            // Update status with real progress and remaining estimate
-            const remaining = totalChunks - i - 1;
-            const remEst = remaining > 0
-                ? ` (~${Math.round(perChunkAvg * remaining)}s remaining)`
-                : '';
-            setStatus('transcribing', pct,
-                i + 1 < totalChunks
-                    ? `Transcribing chunk ${i + 1} of ${totalChunks}${remEst}...`
-                    : 'Finishing transcription...');
-        }
+            return result.chunks;
+        });
 
         setStatus('transcribing', 100, 'Transcription complete!');
 
@@ -751,7 +780,7 @@ async function runPipeline(videoFile) {
         }
 
         // Step 3: Show results
-        state.status = 'complete';
+        setStatus('complete', 100);
         renderResults();
 
     } catch (err) {
@@ -777,12 +806,17 @@ function renderResults() {
     dom.videoPreview.src = videoURL;
 
     // Set subtitle track
-    const vttBlob = new Blob([generateVTT(state.subtitles)], { type: 'text/vtt' });
-    const vttURL = URL.createObjectURL(vttBlob);
-    dom.subtitleTrack.src = vttURL;
+    updateSubtitleTrack();
 
     // Show copy/download buttons
     updateExportButtons();
+}
+
+function updateSubtitleTrack() {
+    const oldURL = dom.subtitleTrack.src;
+    const vttBlob = new Blob([generateVTT(state.subtitles)], { type: 'text/vtt' });
+    dom.subtitleTrack.src = URL.createObjectURL(vttBlob);
+    if (oldURL) URL.revokeObjectURL(oldURL);
 }
 
 function renderSubtitleEditor() {
@@ -807,6 +841,7 @@ function renderSubtitleEditor() {
         textInput.value = sub.text;
         textInput.addEventListener('input', () => {
             state.subtitles[i].text = textInput.value;
+            updateSubtitleTrack();
             updateExportButtons();
         });
 
